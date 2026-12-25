@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from backtest_engine._core import run_engine
+from backtest_engine import ExitReason, run_engine
 
 TICK_SIZE = 0.25
 POINT_VALUE = 5.0   # MES: $5/point
@@ -10,8 +10,8 @@ COMMISSION = 0.62   # per side
 
 
 def _run(bars, orders):
-    """Helper: call the C++ engine with the fixture data."""
-    return run_engine(
+    """Call the C++ engine and return each trade as a dict, for easy comparison."""
+    trades = run_engine(
         bars["open"], bars["high"], bars["low"], bars["close"],
         bars["session_date"], bars["instrument_id"],
         orders["signal_bar"],
@@ -23,6 +23,10 @@ def _run(bars, orders):
         orders["contracts"],
         TICK_SIZE, POINT_VALUE, COMMISSION,
     )
+    rows = [dict(zip(trades.dtype.names, row)) for row in trades.tolist()]
+    for row in rows:
+        row["exit_reason"] = ExitReason(row["exit_reason"]).name.lower()
+    return rows
 
 
 class TestFillRules:

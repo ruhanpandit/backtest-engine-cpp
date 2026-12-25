@@ -159,7 +159,7 @@ std::vector<engine::Order> read_orders(
 
 // ---- Bindings -------------------------------------------------------------
 
-py::list run_engine_py(
+py::array_t<engine::Trade> run_engine_py(
     const py::array& open,
     const py::array& high,
     const py::array& low,
@@ -186,34 +186,23 @@ py::list run_engine_py(
 
     engine::EngineParams params{tick_size, point_value, commission_per_side};
 
-    auto trades = engine::run(
-        bars.open, bars.high, bars.low, bars.close,
-        bars.session_date, bars.instrument_id,
-        bars.num_bars,
-        orders.data(), static_cast<int64_t>(orders.size()),
-        params);
+    // The loop touches only raw pointers and C++ structs, so other Python
+    // threads can run meanwhile. The arguments keep the arrays alive, but
+    // callers must not modify them until this returns.
+    std::vector<engine::Trade> trades;
+    {
+        py::gil_scoped_release release;
+        trades = engine::run(
+            bars.open, bars.high, bars.low, bars.close,
+            bars.session_date, bars.instrument_id,
+            bars.num_bars,
+            orders.data(), static_cast<int64_t>(orders.size()),
+            params);
+    }   // GIL is held again here, before creating the NumPy result
 
-    py::list result;
-    for (const auto& t : trades) {
-        py::dict d;
-        d["entry_bar"]   = t.entry_bar;
-        d["exit_bar"]    = t.exit_bar;
-        d["entry_price"] = t.entry_price;
-        d["exit_price"]  = t.exit_price;
-        d["pnl"]         = t.pnl;
-
-        const char* reason = "unknown";
-        switch (t.exit_reason) {
-            case engine::ExitReason::Target:    reason = "target";  break;
-            case engine::ExitReason::Stop:      reason = "stop";    break;
-            case engine::ExitReason::Session:   reason = "session"; break;
-            case engine::ExitReason::Roll:      reason = "roll";    break;
-            case engine::ExitReason::EndOfData: reason = "eod";     break;
-        }
-        d["exit_reason"] = reason;
-        result.append(d);
-    }
-    return result;
+    // One block copy into a NumPy structured array, one row per trade.
+    return py::array_t<engine::Trade>(
+        static_cast<py::ssize_t>(trades.size()), trades.data());
 }
 
 // Addresses the engine reads from, via the same path run_engine uses.
@@ -238,8 +227,20 @@ py::dict bar_addresses(
 }
 
 PYBIND11_MODULE(_core, m) {
+    PYBIND11_NUMPY_DTYPE(engine::Trade, entry_bar, exit_bar, entry_price,
+                         exit_price, exit_reason, pnl);
+
+    // Names for the integer exit_reason codes, defined once, in engine.hpp.
+    py::dict reasons;
+    reasons["TARGET"]      = static_cast<int32_t>(engine::ExitReason::Target);
+    reasons["STOP"]        = static_cast<int32_t>(engine::ExitReason::Stop);
+    reasons["SESSION"]     = static_cast<int32_t>(engine::ExitReason::Session);
+    reasons["ROLL"]        = static_cast<int32_t>(engine::ExitReason::Roll);
+    reasons["END_OF_DATA"] = static_cast<int32_t>(engine::ExitReason::EndOfData);
+    m.attr("EXIT_REASONS") = reasons;
+
     m.doc() = "C++20 backtest execution engine";
     m.def("hello", &hello, "Smoke test that the C++ extension loads");
-    m.def("run_engine", &run_engine_py, "Run the backtest engine");
+    m.def("run_engine", &run_engine_py, "Run the backtest engine; returns a structured array of trades");
     m.def("_bar_addresses", &bar_addresses, "Bar data addresses seen by C++");
 }
