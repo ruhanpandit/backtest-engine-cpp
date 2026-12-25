@@ -81,8 +81,12 @@ class TestFillRules:
         assert round(total, 2) == 47.53
 
 
-def _run_one(rows, side, stop, target, session=None, instrument=None):
-    """Run one market order signalled on bar 0. rows = (open, high, low, close)."""
+def _simulate(rows, side, stop, target, limit=None, session=None, instrument=None):
+    """Run one order signalled on bar 0. rows = (open, high, low, close).
+
+    Market order unless limit is given. Returns a list of
+    (exit_reason, exit_bar, exit_price, pnl).
+    """
     o, h, l, c = (np.array(col, dtype=np.float64) for col in zip(*rows))
     n = len(rows)
     bars = {
@@ -93,16 +97,23 @@ def _run_one(rows, side, stop, target, session=None, instrument=None):
     orders = {
         "signal_bar": np.array([0], dtype=np.int64),
         "side": np.array([side], dtype=np.int32),
-        "entry_type": np.array([0], dtype=np.int32),
-        "entry_price": np.array([0.0]),
+        "entry_type": np.array([0 if limit is None else 1], dtype=np.int32),
+        "entry_price": np.array([limit or 0.0], dtype=np.float64),
         "stop": np.array([stop], dtype=np.float64),
         "target": np.array([target], dtype=np.float64),
         "contracts": np.array([1], dtype=np.int32),
     }
-    trades = _run(bars, orders)
+    return [
+        (t["exit_reason"], t["exit_bar"], t["exit_price"], t["pnl"])
+        for t in _run(bars, orders)
+    ]
+
+
+def _run_one(*args, **kwargs):
+    """Like _simulate, but requires exactly one trade and returns it."""
+    trades = _simulate(*args, **kwargs)
     assert len(trades) == 1
-    t = trades[0]
-    return t["exit_reason"], t["exit_bar"], t["exit_price"], t["pnl"]
+    return trades[0]
 
 
 def test_plain_stop():
@@ -143,3 +154,95 @@ class TestLastBarBeforeBoundary:
         rows = [(100, 101, 99, 100), (100, 102, 99, 101), GAP_BAR]
         # (101 - 100.25) * $5 - $1.24
         assert _run_one(rows, 1, 95, 110, **boundary) == (reason, 1, 101.0, 2.51)
+
+
+@pytest.mark.parametrize("side, stop, target, gap_bar, fill", [
+    pytest.param(1, 95, 110, (90, 91, 89, 90), 90.0, id="long"),
+    pytest.param(-1, 105, 90, (110, 111, 109, 110), 110.0, id="short"),
+])
+def test_gap_through_stop_fills_at_open(side, stop, target, gap_bar, fill):
+    """Rule 2: 10.25 points lost, not the 5.25 the stop price would give."""
+    rows = [(100, 101, 99, 100), (100, 101, 99, 100), gap_bar]
+    assert _run_one(rows, side, stop, target) == ("stop", 2, fill, -52.49)
+
+
+@pytest.mark.parametrize("boundary", [
+    pytest.param({"session": [20230901, 20230902, 20230902]}, id="session"),
+    pytest.param({"instrument": [1, 2, 2]}, id="roll"),
+])
+def test_market_signal_on_last_bar_is_cancelled(boundary):
+    """Rule 8."""
+    rows = [(100, 101, 99, 100), (100, 101, 99, 100), (100, 111, 99, 110)]
+    assert _simulate(rows, 1, 95, 110, **boundary) == []
+
+
+# Limit 4500, stop 5 points away, target 10 points away, on both sides.
+BUY = {"side": 1, "limit": 4500, "stop": 4495, "target": 4510}
+SELL = {"side": -1, "limit": 4500, "stop": 4505, "target": 4490}
+BUY_SIGNAL = (4505, 4506, 4504, 4505)
+SELL_SIGNAL = (4495, 4496, 4494, 4495)
+
+
+class TestLimitEntry:
+    @pytest.mark.parametrize("order, rows", [
+        pytest.param(BUY, [BUY_SIGNAL, (4505, 4506, 4500, 4501)], id="buy"),
+        pytest.param(SELL, [SELL_SIGNAL, (4495, 4500, 4494, 4499)], id="sell"),
+    ])
+    def test_touch_does_not_fill(self, order, rows):
+        """Rule 6."""
+        assert _simulate(rows, **order) == []
+
+    @pytest.mark.parametrize("order, rows, expected", [
+        pytest.param(BUY, [BUY_SIGNAL, (4505, 4506, 4499.75, 4501), (4501, 4511, 4500.5, 4509)],
+                     ("target", 2, 4510.0, 48.76), id="buy"),
+        pytest.param(SELL, [SELL_SIGNAL, (4495, 4500.25, 4494, 4499), (4499, 4499.5, 4489, 4491)],
+                     ("target", 2, 4490.0, 48.76), id="sell"),
+    ])
+    def test_one_tick_through_fills_at_limit(self, order, rows, expected):
+        """Rule 6: 10 points * $5 - $1.24, no slippage."""
+        assert _run_one(rows, **order) == expected
+
+    @pytest.mark.parametrize("order, rows, expected", [
+        pytest.param(BUY, [BUY_SIGNAL, (4498, 4511, 4497, 4508)],
+                     ("target", 1, 4510.0, 58.76), id="buy"),
+        pytest.param(SELL, [SELL_SIGNAL, (4502, 4503, 4489, 4492)],
+                     ("target", 1, 4490.0, 58.76), id="sell"),
+    ])
+    def test_open_past_limit_fills_at_open(self, order, rows, expected):
+        """Rule 7: 12 points, and the target counts on the fill bar."""
+        assert _run_one(rows, **order) == expected
+
+    @pytest.mark.parametrize("order, rows, expected", [
+        pytest.param(BUY, [BUY_SIGNAL, (4505, 4511, 4499, 4502), (4502, 4503, 4494, 4495)],
+                     ("stop", 2, 4495.0, -26.24), id="buy"),
+        pytest.param(SELL, [SELL_SIGNAL, (4495, 4501, 4489, 4498), (4498, 4506, 4497, 4505)],
+                     ("stop", 2, 4505.0, -26.24), id="sell"),
+    ])
+    def test_mid_bar_fill_ignores_target_on_that_bar(self, order, rows, expected):
+        """Rule 10: target in range on bar 1 may predate the fill."""
+        assert _run_one(rows, **order) == expected
+
+    @pytest.mark.parametrize("order, rows, expected", [
+        pytest.param(BUY, [BUY_SIGNAL, (4505, 4506, 4494, 4496)],
+                     ("stop", 1, 4495.0, -26.24), id="buy"),
+        pytest.param(SELL, [SELL_SIGNAL, (4495, 4506, 4494, 4504)],
+                     ("stop", 1, 4505.0, -26.24), id="sell"),
+    ])
+    def test_mid_bar_fill_can_stop_on_that_bar(self, order, rows, expected):
+        """Rule 10."""
+        assert _run_one(rows, **order) == expected
+
+    @pytest.mark.parametrize("boundary", [
+        pytest.param({"session": [20230901, 20230901, 20230902]}, id="session"),
+        pytest.param({"instrument": [1, 1, 2]}, id="roll"),
+    ])
+    def test_unfilled_limit_is_cancelled_at_boundary(self, boundary):
+        """Rule 9: bar 2 would fill, but the order is already dead."""
+        rows = [BUY_SIGNAL, (4505, 4506, 4504, 4505), (4498, 4499, 4497, 4498)]
+        assert _simulate(rows, **BUY, **boundary) == []
+
+    def test_mid_bar_fill_on_last_bar_flattens_at_close(self):
+        """Rules 4 and 10 together: target ignored, exit at the close."""
+        rows = [BUY_SIGNAL, (4505, 4511, 4499, 4502), (4550, 4551, 4549, 4550)]
+        got = _run_one(rows, **BUY, session=[20230901, 20230901, 20230902])
+        assert got == ("session", 1, 4502.0, 8.76)

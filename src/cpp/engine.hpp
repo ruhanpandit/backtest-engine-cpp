@@ -2,7 +2,10 @@
 
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <vector>
+
+#include <optional>
 
 namespace engine {
 
@@ -52,6 +55,62 @@ inline double round_cent(double x) {
     return std::round(x * 100.0) / 100.0;
 }
 
+// ---- Limit entry fills ----------------------------------------------------
+
+struct LimitFill {
+    int64_t bar;
+    double  price;
+    bool    at_open;   // true: target can count on the fill bar (rule 10)
+};
+
+inline std::optional<LimitFill> find_buy_limit_fill(
+    const double* open, const double* low,
+    const int32_t* session_date, const int64_t* instrument_id,
+    int64_t num_bars, int64_t signal_bar,
+    double limit, double tick_size)
+{
+    for (int64_t bi = signal_bar + 1; bi < num_bars; ++bi) {
+        // Rules 8, 9: session or contract changed, cancel
+        if (session_date[bi] != session_date[signal_bar]
+            || instrument_id[bi] != instrument_id[signal_bar]) {
+            return std::nullopt;
+        }
+        // Rule 7: opened at a better price, fill at the open
+        if (open[bi] < limit) {
+            return LimitFill{bi, open[bi], true};
+        }
+        // Rule 6: traded at least one tick through, fill at the limit
+        if (low[bi] <= limit - tick_size) {
+            return LimitFill{bi, limit, false};
+        }
+    }
+    return std::nullopt;   // never filled
+}
+
+inline std::optional<LimitFill> find_sell_limit_fill(
+    const double* open, const double* high,
+    const int32_t* session_date, const int64_t* instrument_id,
+    int64_t num_bars, int64_t signal_bar,
+    double limit, double tick_size)
+{
+    for (int64_t bi = signal_bar + 1; bi < num_bars; ++bi) {
+        // Rules 8, 9: session or contract changed, cancel
+        if (session_date[bi] != session_date[signal_bar]
+            || instrument_id[bi] != instrument_id[signal_bar]) {
+            return std::nullopt;
+        }
+        // Rule 7: opened at a better price, fill at the open
+        if (open[bi] > limit) {
+            return LimitFill{bi, open[bi], true};
+        }
+        // Rule 6: traded at least one tick through, fill at the limit
+        if (high[bi] >= limit + tick_size) {
+            return LimitFill{bi, limit, false};
+        }
+    }
+    return std::nullopt;   // never filled
+}
+
 inline std::vector<Trade> run(
     // bar arrays (length = num_bars)
     const double* open,
@@ -78,16 +137,30 @@ inline std::vector<Trade> run(
 
         // -- Compute entry price ----------------------------------------
         double entry_price = 0.0;
+        bool at_open = true;   // false only for a mid-bar limit fill
         int side_sign = static_cast<int>(ord.side);  // +1 buy, -1 sell
 
         if (ord.entry_type == EntryType::Market) {
-            // Market: open + 1 tick slippage in trade direction
+            // Rule 8: signal on the last bar of a session or contract
+            if (session_date[entry_bar] != session_date[ord.signal_bar]
+                || instrument_id[entry_bar] != instrument_id[ord.signal_bar]) {
+                continue;
+            }
+            // Rule 1: open + 1 tick slippage in trade direction
             entry_price = open[entry_bar]
                         + side_sign * params.tick_size;
         } else {
-            // Limit entry (Day 4)
-            // TODO: implement limit fill logic
-            continue;
+            const auto fill = (ord.side == Side::Buy)
+                ? find_buy_limit_fill(open, low, session_date, instrument_id,
+                                      num_bars, ord.signal_bar,
+                                      ord.entry_price, params.tick_size)
+                : find_sell_limit_fill(open, high, session_date, instrument_id,
+                                       num_bars, ord.signal_bar,
+                                       ord.entry_price, params.tick_size);
+            if (!fill) continue;
+            entry_bar   = fill->bar;
+            entry_price = fill->price;
+            at_open     = fill->at_open;
         }
 
         // -- Scan for exit ----------------------------------------------
@@ -107,7 +180,13 @@ inline std::vector<Trade> run(
                 target_in_range = low[bi]  <= ord.target;
             }
 
-            // Rule #8: both in range on same bar -> stop wins
+            // Rule 10: after a mid-bar fill, the target may have traded
+            // before we were in, so it cannot count on the fill bar
+            if (bi == entry_bar && !at_open) {
+                target_in_range = false;
+            }
+
+            // Rule #3: both in range on same bar -> stop wins
             if (stop_in_range && target_in_range) {
                 target_in_range = false;
             }
