@@ -95,41 +95,6 @@ inline std::vector<Trade> run(
 
         for (int64_t bi = entry_bar; bi < num_bars; ++bi) {
 
-            // Session flatten: next bar has a different session_date
-            // Check if we need to flatten at the *next* bar's open
-            if (bi + 1 < num_bars
-                && session_date[bi + 1] != session_date[bi]) {
-                double exit_price = open[bi + 1];
-                double raw_pnl = (exit_price - entry_price)
-                               * side_sign * params.point_value
-                               * ord.contracts;
-                trades.push_back({
-                    entry_bar, bi + 1, entry_price, exit_price,
-                    ExitReason::Session,
-                    round_cent(raw_pnl - 2.0 * params.commission_per_side
-                               * ord.contracts),
-                });
-                filled = true;
-                break;
-            }
-
-            // Roll flatten: next bar has a different instrument_id
-            if (bi + 1 < num_bars
-                && instrument_id[bi + 1] != instrument_id[bi]) {
-                double exit_price = open[bi + 1];
-                double raw_pnl = (exit_price - entry_price)
-                               * side_sign * params.point_value
-                               * ord.contracts;
-                trades.push_back({
-                    entry_bar, bi + 1, entry_price, exit_price,
-                    ExitReason::Roll,
-                    round_cent(raw_pnl - 2.0 * params.commission_per_side
-                               * ord.contracts),
-                });
-                filled = true;
-                break;
-            }
-
             // Stop and target check
             bool stop_in_range = false;
             bool target_in_range = false;
@@ -179,6 +144,45 @@ inline std::vector<Trade> run(
                 trades.push_back({
                     entry_bar, bi, entry_price, exit_price,
                     ExitReason::Target,
+                    round_cent(raw_pnl - 2.0 * params.commission_per_side
+                               * ord.contracts),
+                });
+                filled = true;
+                break;
+            }
+
+            // Flatten checks run after stop/target: those orders were live
+            // during this bar, the flatten only happens at its close.
+            // Filling at close[bi], not open[bi + 1], keeps the overnight
+            // gap and the contract price gap out of P&L.
+
+            // Session flatten: this is the last bar of its session_date
+            if (bi + 1 < num_bars
+                && session_date[bi + 1] != session_date[bi]) {
+                double exit_price = close[bi];
+                double raw_pnl = (exit_price - entry_price)
+                               * side_sign * params.point_value
+                               * ord.contracts;
+                trades.push_back({
+                    entry_bar, bi, entry_price, exit_price,
+                    ExitReason::Session,
+                    round_cent(raw_pnl - 2.0 * params.commission_per_side
+                               * ord.contracts),
+                });
+                filled = true;
+                break;
+            }
+
+            // Roll flatten: this is the last bar of its instrument_id
+            if (bi + 1 < num_bars
+                && instrument_id[bi + 1] != instrument_id[bi]) {
+                double exit_price = close[bi];
+                double raw_pnl = (exit_price - entry_price)
+                               * side_sign * params.point_value
+                               * ord.contracts;
+                trades.push_back({
+                    entry_bar, bi, entry_price, exit_price,
+                    ExitReason::Roll,
                     round_cent(raw_pnl - 2.0 * params.commission_per_side
                                * ord.contracts),
                 });

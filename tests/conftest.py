@@ -30,7 +30,7 @@ def ten_bar_fixture():
     Expected results (MES: $5/point, tick 0.25, commission $0.62/side):
         Trade 1: entry bar 1 @ 4503.25, exit bar 2 @ 4514.00, target hit, +$52.51
         Trade 2: entry bar 5 @ 4505.25, exit bar 5 @ 4503.00, stop (same-bar), -$12.49
-        Trade 3: entry bar 8 @ 4498.25, exit bar 9 @ 4500.00, session flatten, +$7.51
+        Trade 3: entry bar 8 @ 4498.25, exit bar 8 @ 4500.00 (close), session flatten, +$7.51
         Total: +$47.53
     """
     bars = {
@@ -107,7 +107,7 @@ def ten_bar_fixture():
         },
         {
             "entry_bar": 8,
-            "exit_bar": 9,
+            "exit_bar": 8,
             "entry_price": 4498.25,
             "exit_price": 4500.00,
             "exit_reason": "session",
