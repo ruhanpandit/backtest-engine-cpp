@@ -76,9 +76,48 @@ def test_bad_order_value_raises(inputs, name, bad):
         _run(inputs)
 
 
+@pytest.mark.parametrize("name", ["entry_price", "stop", "target"])
+@pytest.mark.parametrize("bad", [4497.3814, 4500.125, float("nan"), float("inf")])
+def test_off_grid_price_raises(inputs, name, bad):
+    inputs["entry_type"][1] = 1
+    inputs["entry_price"][1] = 4505.0
+    inputs[name][1] = bad
+    with pytest.raises(ValueError, match=rf"{name}\[1\].*multiple of tick_size"):
+        _run(inputs)
+
+
+def test_tiny_float_error_in_a_price_is_accepted(inputs):
+    inputs["stop"][1] += 1e-9
+    assert len(_run(inputs)) == 4
+
+
+def test_market_order_ignores_entry_price(inputs):
+    inputs["entry_price"][1] = 4497.3814
+    assert len(_run(inputs)) == 4
+
+
+@pytest.mark.parametrize("params, message", [
+    pytest.param((0.0, 5.0, 0.62), "tick_size", id="tick_size"),
+    pytest.param((0.25, 5.0, 0.62, -1), "exit_slippage_ticks", id="exit_slippage_ticks"),
+])
+def test_bad_param_raises(inputs, params, message):
+    with pytest.raises(ValueError, match=message):
+        _core.run_engine(*(inputs[n] for n in BAR_NAMES + ORDER_NAMES), *params)
+
+
 def test_signal_on_final_bar_is_valid_but_never_fills(inputs):
     inputs["signal_bar"][2] = 9
     assert len(_run(inputs)) == 3
+
+
+def test_order_index_matches_trades_to_orders(inputs):
+    """Orders 0 and 2 never fill, so row position alone would mislabel 1 and 3."""
+    inputs["entry_type"][0] = 1
+    inputs["entry_price"][0] = 4400.0   # limit far below the market
+    inputs["signal_bar"][2] = 9         # signal on the last bar
+    trades = _run(inputs)
+    assert trades["order_index"].tolist() == [1, 3]
+    assert trades["entry_bar"].tolist() == [5, 1]
 
 
 def test_empty_orders_returns_no_trades(inputs):
@@ -91,11 +130,12 @@ def test_trades_are_a_structured_array(inputs):
     trades = _run(inputs)
     assert isinstance(trades, np.ndarray)
     assert {n: trades.dtype[n] for n in trades.dtype.names} == {
+        "order_index": np.int64,
         "entry_bar": np.int64, "exit_bar": np.int64,
         "entry_price": np.float64, "exit_price": np.float64,
         "exit_reason": np.int32, "pnl": np.float64,
     }
-    assert trades["pnl"].tolist() == [52.51, -12.49, 7.51, -27.49]
+    assert trades["pnl"].tolist() == [52.51, -13.74, 6.26, -28.74]
 
 
 def test_gil_is_released_during_run():

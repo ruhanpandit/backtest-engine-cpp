@@ -1,11 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <optional>
 #include <vector>
-
-#include <optional>
 
 namespace engine {
 
@@ -33,6 +32,7 @@ struct Order {
 };
 
 struct Trade {
+    int64_t order_index;   // position of the order in the input arrays
     int64_t entry_bar;
     int64_t exit_bar;
     double  entry_price;
@@ -47,12 +47,24 @@ struct EngineParams {
     double tick_size;          // 0.25 for ES/MES/NQ/MNQ
     double point_value;        // MES=5.0, MNQ=2.0
     double commission_per_side;
+    int32_t exit_slippage_ticks;   // paid by stop and flatten exits, not targets
 };
 
 // ---- Core function --------------------------------------------------------
 
 inline double round_cent(double x) {
     return std::round(x * 100.0) / 100.0;
+}
+
+// Prices within this fraction of a tick count as equal. 100.1 + 0.1 is not
+// exactly 100.2 in binary, so a bare <= can miss a true one-tick move.
+inline constexpr double kTickTolerance = 1e-6;
+
+// True if price is a whole number of ticks. False for NaN and infinity,
+// because any comparison with NaN is false.
+inline bool on_tick(double price, double tick_size) {
+    const double ticks = price / tick_size;
+    return std::abs(ticks - std::round(ticks)) <= kTickTolerance;
 }
 
 // ---- Limit entry fills ----------------------------------------------------
@@ -69,18 +81,20 @@ inline std::optional<LimitFill> find_buy_limit_fill(
     int64_t num_bars, int64_t signal_bar,
     double limit, double tick_size)
 {
+    const double tolerance = kTickTolerance * tick_size;
     for (int64_t bi = signal_bar + 1; bi < num_bars; ++bi) {
         // Rules 8, 9: session or contract changed, cancel
         if (session_date[bi] != session_date[signal_bar]
             || instrument_id[bi] != instrument_id[signal_bar]) {
             return std::nullopt;
         }
-        // Rule 7: opened at a better price, fill at the open
-        if (open[bi] < limit) {
-            return LimitFill{bi, open[bi], true};
+        // Rule 7: opened past the limit, fill like a market order capped
+        // at the limit
+        if (open[bi] < limit - tolerance) {
+            return LimitFill{bi, std::min(open[bi] + tick_size, limit), true};
         }
         // Rule 6: traded at least one tick through, fill at the limit
-        if (low[bi] <= limit - tick_size) {
+        if (low[bi] <= limit - tick_size + tolerance) {
             return LimitFill{bi, limit, false};
         }
     }
@@ -93,18 +107,20 @@ inline std::optional<LimitFill> find_sell_limit_fill(
     int64_t num_bars, int64_t signal_bar,
     double limit, double tick_size)
 {
+    const double tolerance = kTickTolerance * tick_size;
     for (int64_t bi = signal_bar + 1; bi < num_bars; ++bi) {
         // Rules 8, 9: session or contract changed, cancel
         if (session_date[bi] != session_date[signal_bar]
             || instrument_id[bi] != instrument_id[signal_bar]) {
             return std::nullopt;
         }
-        // Rule 7: opened at a better price, fill at the open
-        if (open[bi] > limit) {
-            return LimitFill{bi, open[bi], true};
+        // Rule 7: opened past the limit, fill like a market order capped
+        // at the limit
+        if (open[bi] > limit + tolerance) {
+            return LimitFill{bi, std::max(open[bi] - tick_size, limit), true};
         }
         // Rule 6: traded at least one tick through, fill at the limit
-        if (high[bi] >= limit + tick_size) {
+        if (high[bi] >= limit + tick_size - tolerance) {
             return LimitFill{bi, limit, false};
         }
     }
@@ -126,6 +142,7 @@ inline std::vector<Trade> run(
     // params
     const EngineParams& params)
 {
+    const double tolerance = kTickTolerance * params.tick_size;
     std::vector<Trade> trades;
     trades.reserve(static_cast<size_t>(num_orders));
 
@@ -163,6 +180,32 @@ inline std::vector<Trade> run(
             at_open     = fill->at_open;
         }
 
+        // Every exit goes through here, so P&L is computed in one place.
+        // Stops and flattens are market orders, so they pay slippage. A
+        // target is a limit order and fills at its own price.
+        const auto record_trade = [&](int64_t exit_bar, double exit_price,
+                                      ExitReason reason) {
+            if (reason != ExitReason::Target) {
+                exit_price -= side_sign * params.exit_slippage_ticks
+                            * params.tick_size;
+            }
+            const double raw_pnl = (exit_price - entry_price)
+                                 * side_sign * params.point_value
+                                 * ord.contracts;
+            trades.push_back({
+                oi, entry_bar, exit_bar, entry_price, exit_price, reason,
+                round_cent(raw_pnl - 2.0 * params.commission_per_side
+                           * ord.contracts),
+            });
+        };
+
+        // A stop triggers on a touch. Rule 11: a target is a resting limit
+        // order, so like rule 6 it needs a trade-through of one tick.
+        // Computed once here because the scan below is the hot loop.
+        const double stop_trigger = ord.stop + side_sign * tolerance;
+        const double target_trigger =
+            ord.target + side_sign * (params.tick_size - tolerance);
+
         // -- Scan for exit ----------------------------------------------
         bool filled = false;
 
@@ -173,11 +216,11 @@ inline std::vector<Trade> run(
             bool target_in_range = false;
 
             if (ord.side == Side::Buy) {
-                stop_in_range   = low[bi]  <= ord.stop;
-                target_in_range = high[bi] >= ord.target;
+                stop_in_range   = low[bi]  <= stop_trigger;
+                target_in_range = high[bi] >= target_trigger;
             } else {
-                stop_in_range   = high[bi] >= ord.stop;
-                target_in_range = low[bi]  <= ord.target;
+                stop_in_range   = high[bi] >= stop_trigger;
+                target_in_range = low[bi]  <= target_trigger;
             }
 
             // Rule 10: after a mid-bar fill, the target may have traded
@@ -202,30 +245,13 @@ inline std::vector<Trade> run(
                                ? open[bi] : ord.stop;
                 }
 
-                double raw_pnl = (exit_price - entry_price)
-                               * side_sign * params.point_value
-                               * ord.contracts;
-                trades.push_back({
-                    entry_bar, bi, entry_price, exit_price,
-                    ExitReason::Stop,
-                    round_cent(raw_pnl - 2.0 * params.commission_per_side
-                               * ord.contracts),
-                });
+                record_trade(bi, exit_price, ExitReason::Stop);
                 filled = true;
                 break;
             }
 
             if (target_in_range) {
-                double exit_price = ord.target;
-                double raw_pnl = (exit_price - entry_price)
-                               * side_sign * params.point_value
-                               * ord.contracts;
-                trades.push_back({
-                    entry_bar, bi, entry_price, exit_price,
-                    ExitReason::Target,
-                    round_cent(raw_pnl - 2.0 * params.commission_per_side
-                               * ord.contracts),
-                });
+                record_trade(bi, ord.target, ExitReason::Target);
                 filled = true;
                 break;
             }
@@ -238,16 +264,7 @@ inline std::vector<Trade> run(
             // Session flatten: this is the last bar of its session_date
             if (bi + 1 < num_bars
                 && session_date[bi + 1] != session_date[bi]) {
-                double exit_price = close[bi];
-                double raw_pnl = (exit_price - entry_price)
-                               * side_sign * params.point_value
-                               * ord.contracts;
-                trades.push_back({
-                    entry_bar, bi, entry_price, exit_price,
-                    ExitReason::Session,
-                    round_cent(raw_pnl - 2.0 * params.commission_per_side
-                               * ord.contracts),
-                });
+                record_trade(bi, close[bi], ExitReason::Session);
                 filled = true;
                 break;
             }
@@ -255,16 +272,7 @@ inline std::vector<Trade> run(
             // Roll flatten: this is the last bar of its instrument_id
             if (bi + 1 < num_bars
                 && instrument_id[bi + 1] != instrument_id[bi]) {
-                double exit_price = close[bi];
-                double raw_pnl = (exit_price - entry_price)
-                               * side_sign * params.point_value
-                               * ord.contracts;
-                trades.push_back({
-                    entry_bar, bi, entry_price, exit_price,
-                    ExitReason::Roll,
-                    round_cent(raw_pnl - 2.0 * params.commission_per_side
-                               * ord.contracts),
-                });
+                record_trade(bi, close[bi], ExitReason::Roll);
                 filled = true;
                 break;
             }
@@ -272,16 +280,8 @@ inline std::vector<Trade> run(
 
         // If we scanned all bars with no exit, flatten at last close
         if (!filled) {
-            double exit_price = close[num_bars - 1];
-            double raw_pnl = (exit_price - entry_price)
-                           * side_sign * params.point_value
-                           * ord.contracts;
-            trades.push_back({
-                entry_bar, num_bars - 1, entry_price, exit_price,
-                ExitReason::EndOfData,
-                round_cent(raw_pnl - 2.0 * params.commission_per_side
-                           * ord.contracts),
-            });
+            record_trade(num_bars - 1, close[num_bars - 1],
+                         ExitReason::EndOfData);
         }
     }
 

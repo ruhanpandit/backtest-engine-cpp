@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "backtest-engine-cpp"
-version = "0.1.0"
+version = "0.2.0"
 description = "C++20 backtest execution engine with pybind11 bindings"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]

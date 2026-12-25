@@ -32,6 +32,6 @@ def test_two_weeks_spanning_a_roll():
     # No trade is held across a session or a roll.
     assert (a["session_date"][entry] == a["session_date"][exit_]).all()
     assert (a["instrument_id"][entry] == a["instrument_id"][exit_]).all()
-    # Every exit happens at a price its bar actually traded.
-    assert (trades["exit_price"] >= a["low"][exit_]).all()
-    assert (trades["exit_price"] <= a["high"][exit_]).all()
+    # Every exit is within its bar, give or take the 1 tick of exit slippage.
+    assert (trades["exit_price"] >= a["low"][exit_] - 0.25).all()
+    assert (trades["exit_price"] <= a["high"][exit_] + 0.25).all()

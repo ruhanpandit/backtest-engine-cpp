@@ -28,12 +28,13 @@ def ten_bar_fixture():
         Trade 3: signal bar 7, market buy, stop 4490.00, target 4510.00
         Trade 4: signal bar 0, market sell, stop 4508.00, target 4490.00
 
-    Expected results (MES: $5/point, tick 0.25, commission $0.62/side):
+    Expected results (MES: $5/point, tick 0.25, commission $0.62/side,
+    1 tick of slippage on stop and flatten exits):
         Trade 1: entry bar 1 @ 4503.25, exit bar 2 @ 4514.00, target hit, +$52.51
-        Trade 2: entry bar 5 @ 4505.25, exit bar 5 @ 4503.00, stop (same-bar), -$12.49
-        Trade 3: entry bar 8 @ 4498.25, exit bar 8 @ 4500.00 (close), session flatten, +$7.51
-        Trade 4: entry bar 1 @ 4502.75, exit bar 1 @ 4508.00, stop hit, -$27.49
-        Total: +$20.04
+        Trade 2: entry bar 5 @ 4505.25, exit bar 5 @ 4502.75, stop (same-bar), -$13.74
+        Trade 3: entry bar 8 @ 4498.25, exit bar 8 @ 4499.75 (close - 1 tick), session flatten, +$6.26
+        Trade 4: entry bar 1 @ 4502.75, exit bar 1 @ 4508.25, stop hit, -$28.74
+        Total: +$16.29
     """
     bars = {
         "ts_ns": np.array([
@@ -93,6 +94,7 @@ def ten_bar_fixture():
 
     expected_trades = [
         {
+            "order_index": 0,
             "entry_bar": 1,
             "exit_bar": 2,
             "entry_price": 4503.25,
@@ -101,28 +103,31 @@ def ten_bar_fixture():
             "pnl": 52.51,
         },
         {
+            "order_index": 1,
             "entry_bar": 5,
             "exit_bar": 5,
             "entry_price": 4505.25,
-            "exit_price": 4503.00,
+            "exit_price": 4502.75,
             "exit_reason": "stop",
-            "pnl": -12.49,
+            "pnl": -13.74,
         },
         {
+            "order_index": 2,
             "entry_bar": 8,
             "exit_bar": 8,
             "entry_price": 4498.25,
-            "exit_price": 4500.00,
+            "exit_price": 4499.75,
             "exit_reason": "session",
-            "pnl": 7.51,
+            "pnl": 6.26,
         },
         {
+            "order_index": 3,
             "entry_bar": 1,
             "exit_bar": 1,
             "entry_price": 4502.75,
-            "exit_price": 4508.00,
+            "exit_price": 4508.25,
             "exit_reason": "stop",
-            "pnl": -27.49,
+            "pnl": -28.74,
         },
     ]
 

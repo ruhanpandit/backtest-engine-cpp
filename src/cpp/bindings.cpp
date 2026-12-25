@@ -2,6 +2,7 @@
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -101,11 +102,22 @@ T read(const py::array& a, py::ssize_t i) {
                                 + std::to_string(value) + ", " + rule);
 }
 
+void check_on_tick(const std::string& name, py::ssize_t i,
+                   double price, double tick_size) {
+    if (!engine::on_tick(price, tick_size)) {
+        throw std::invalid_argument(
+            name + "[" + std::to_string(i) + "] = "
+            + py::repr(py::float_(price)).cast<std::string>()
+            + ", must be a multiple of tick_size ("
+            + py::repr(py::float_(tick_size)).cast<std::string>() + ")");
+    }
+}
+
 std::vector<engine::Order> read_orders(
     const py::array& signal_bar, const py::array& side,
     const py::array& entry_type, const py::array& entry_price,
     const py::array& stop, const py::array& target,
-    const py::array& contracts, int64_t num_bars) {
+    const py::array& contracts, int64_t num_bars, double tick_size) {
     check_column<int64_t>(signal_bar, "signal_bar");
     check_column<int32_t>(side, "side");
     check_column<int32_t>(entry_type, "entry_type");
@@ -143,14 +155,22 @@ std::vector<engine::Order> read_orders(
         if (ct <= 0) {
             bad_order("contracts", i, ct, "must be positive");
         }
+        const auto ep = read<double>(entry_price, i);
+        const auto sp = read<double>(stop, i);
+        const auto tp = read<double>(target, i);
+        if (et == 1) {   // market orders ignore entry_price
+            check_on_tick("entry_price", i, ep, tick_size);
+        }
+        check_on_tick("stop", i, sp, tick_size);
+        check_on_tick("target", i, tp, tick_size);
 
         orders.push_back({
             sb,
             static_cast<engine::Side>(sd),
             static_cast<engine::EntryType>(et),
-            read<double>(entry_price, i),
-            read<double>(stop, i),
-            read<double>(target, i),
+            ep,
+            sp,
+            tp,
             ct,
         });
     }
@@ -177,14 +197,23 @@ py::array_t<engine::Trade> run_engine_py(
     // params
     double tick_size,
     double point_value,
-    double commission_per_side)
+    double commission_per_side,
+    int32_t exit_slippage_ticks)
 {
+    if (!std::isfinite(tick_size) || tick_size <= 0.0) {
+        throw std::invalid_argument("tick_size must be positive");
+    }
+    if (exit_slippage_ticks < 0) {
+        throw std::invalid_argument("exit_slippage_ticks must not be negative");
+    }
     const Bars bars = view_bars(open, high, low, close,
                                 session_date, instrument_id);
     const auto orders = read_orders(signal_bar, side, entry_type, entry_price,
-                                    stop, target, contracts, bars.num_bars);
+                                    stop, target, contracts, bars.num_bars,
+                                    tick_size);
 
-    engine::EngineParams params{tick_size, point_value, commission_per_side};
+    engine::EngineParams params{tick_size, point_value, commission_per_side,
+                                exit_slippage_ticks};
 
     // The loop touches only raw pointers and C++ structs, so other Python
     // threads can run meanwhile. The arguments keep the arrays alive, but
@@ -227,8 +256,8 @@ py::dict bar_addresses(
 }
 
 PYBIND11_MODULE(_core, m) {
-    PYBIND11_NUMPY_DTYPE(engine::Trade, entry_bar, exit_bar, entry_price,
-                         exit_price, exit_reason, pnl);
+    PYBIND11_NUMPY_DTYPE(engine::Trade, order_index, entry_bar, exit_bar,
+                         entry_price, exit_price, exit_reason, pnl);
 
     // Names for the integer exit_reason codes, defined once, in engine.hpp.
     py::dict reasons;
@@ -241,6 +270,14 @@ PYBIND11_MODULE(_core, m) {
 
     m.doc() = "C++20 backtest execution engine";
     m.def("hello", &hello, "Smoke test that the C++ extension loads");
-    m.def("run_engine", &run_engine_py, "Run the backtest engine; returns a structured array of trades");
+    m.def("run_engine", &run_engine_py,
+          "Run the backtest engine; returns a structured array of trades",
+          py::arg("open"), py::arg("high"), py::arg("low"), py::arg("close"),
+          py::arg("session_date"), py::arg("instrument_id"),
+          py::arg("signal_bar"), py::arg("side"), py::arg("entry_type"),
+          py::arg("entry_price"), py::arg("stop"), py::arg("target"),
+          py::arg("contracts"),
+          py::arg("tick_size"), py::arg("point_value"),
+          py::arg("commission_per_side"), py::arg("exit_slippage_ticks") = 1);
     m.def("_bar_addresses", &bar_addresses, "Bar data addresses seen by C++");
 }
