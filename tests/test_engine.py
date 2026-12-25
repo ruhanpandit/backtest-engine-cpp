@@ -29,10 +29,10 @@ class TestFillRules:
     """Each test maps to one exit path in the fixture."""
 
     def test_trade_count(self, ten_bar_fixture):
-        """Engine must produce exactly 3 trades."""
+        """Engine must produce exactly 4 trades."""
         bars, orders, expected = ten_bar_fixture
         trades = _run(bars, orders)
-        assert len(trades) == 3
+        assert len(trades) == 4
 
     def test_target_hit(self, ten_bar_fixture):
         """Trade 1: market buy bar 0, target 4514.00 hit on bar 2."""
@@ -73,12 +73,17 @@ class TestFillRules:
         assert trade["exit_reason"] == exp["exit_reason"]
         assert trade["pnl"]         == exp["pnl"]
 
+    def test_stop_hit_short(self, ten_bar_fixture):
+        """Trade 4: market sell bar 0, only the stop is in range on bar 1."""
+        bars, orders, expected = ten_bar_fixture
+        assert _run(bars, orders)[3] == expected[3]
+
     def test_total_pnl(self, ten_bar_fixture):
-        """Sum of all three trades must equal +$47.53."""
+        """Sum of all four trades must equal +$20.04."""
         bars, orders, expected = ten_bar_fixture
         trades = _run(bars, orders)
         total = sum(t["pnl"] for t in trades)
-        assert round(total, 2) == 47.53
+        assert round(total, 2) == 20.04
 
 
 def _simulate(rows, side, stop, target, limit=None, session=None, instrument=None):

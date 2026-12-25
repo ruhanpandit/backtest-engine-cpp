@@ -6,7 +6,7 @@ import pytest
 
 @pytest.fixture()
 def ten_bar_fixture():
-    """10-bar MES series with 3 hand-calculated trades.
+    """10-bar MES series with 4 hand-calculated trades.
 
     Bars:
         Bar | Open     | High     | Low      | Close    | Session  | InstID
@@ -26,12 +26,14 @@ def ten_bar_fixture():
         Trade 1: signal bar 0, market buy, stop 4500.00, target 4514.00
         Trade 2: signal bar 4, market buy, stop 4503.00, target 4506.00
         Trade 3: signal bar 7, market buy, stop 4490.00, target 4510.00
+        Trade 4: signal bar 0, market sell, stop 4508.00, target 4490.00
 
     Expected results (MES: $5/point, tick 0.25, commission $0.62/side):
         Trade 1: entry bar 1 @ 4503.25, exit bar 2 @ 4514.00, target hit, +$52.51
         Trade 2: entry bar 5 @ 4505.25, exit bar 5 @ 4503.00, stop (same-bar), -$12.49
         Trade 3: entry bar 8 @ 4498.25, exit bar 8 @ 4500.00 (close), session flatten, +$7.51
-        Total: +$47.53
+        Trade 4: entry bar 1 @ 4502.75, exit bar 1 @ 4508.00, stop hit, -$27.49
+        Total: +$20.04
     """
     bars = {
         "ts_ns": np.array([
@@ -78,6 +80,7 @@ def ten_bar_fixture():
         (0, 1, 0, 0.0,    4500.0, 4514.0, 1),
         (4, 1, 0, 0.0,    4503.0, 4506.0, 1),
         (7, 1, 0, 0.0,    4490.0, 4510.0, 1),
+        (0, -1, 0, 0.0,   4508.0, 4490.0, 1),
     ], dtype=[
         ("signal_bar", np.int64),
         ("side", np.int32),        # 1 = buy, -1 = sell
@@ -112,6 +115,14 @@ def ten_bar_fixture():
             "exit_price": 4500.00,
             "exit_reason": "session",
             "pnl": 7.51,
+        },
+        {
+            "entry_bar": 1,
+            "exit_bar": 1,
+            "entry_price": 4502.75,
+            "exit_price": 4508.00,
+            "exit_reason": "stop",
+            "pnl": -27.49,
         },
     ]
 
